@@ -21,6 +21,7 @@ export interface AggregateDefinition<Command, Event extends DecidedEvent, State>
   domain: string;
   getIdentifier(command: Command): string;
   initialState: State;
+  stateVersion?: number;
   evolve(state: State, event: Event): State;
   precondition?(command: Command, state: State, ctx: AggregateContext): Promise<void> | void;
   decide(command: Command, state: State, ctx: AggregateContext): Promise<Event[]> | Event[];

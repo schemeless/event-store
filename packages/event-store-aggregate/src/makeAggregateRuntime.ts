@@ -15,17 +15,26 @@ function assertAggregateIdentifier(identifier: string, aggregateName: string): s
   return identifier;
 }
 
+function getStateVersion(aggregate: { name: string; stateVersion?: number }): number | undefined {
+  const { name, stateVersion } = aggregate;
+  if (stateVersion !== undefined && (!Number.isSafeInteger(stateVersion) || stateVersion <= 0)) {
+    throw new TypeError(`Aggregate "${name}" stateVersion must be a positive safe integer`);
+  }
+  return stateVersion;
+}
+
 export const makeAggregateRuntime = (
   adapter: AggregateRuntimeAdapter,
   options: AggregateRuntimeOptions = {}
 ): AggregateRuntime => {
   const hydrate: AggregateRuntime['hydrate'] = async (aggregate, identifier) => {
+    const stateVersion = getStateVersion(aggregate);
     const canonicalIdentifier = assertAggregateIdentifier(identifier, aggregate.name);
     let state = aggregate.initialState as any;
     let sequence = 0;
 
     const snapshot = await adapter.getSnapshot?.(aggregate.domain, canonicalIdentifier);
-    if (snapshot) {
+    if (snapshot && (stateVersion === undefined || snapshot.stateVersion === stateVersion)) {
       state = snapshot.state;
       sequence = snapshot.sequence;
     }
@@ -43,6 +52,7 @@ export const makeAggregateRuntime = (
     aggregate: AggregateDefinition<C, E, S>,
     command: C
   ) => {
+    const stateVersion = getStateVersion(aggregate);
     const identifier = assertAggregateIdentifier(aggregate.getIdentifier(command), aggregate.name);
     const hydrated = await hydrate(aggregate, identifier);
     const ctx = { identifier, sequence: hydrated.sequence };
@@ -69,6 +79,7 @@ export const makeAggregateRuntime = (
       state: nextState,
       sequence: nextVersion,
       created: new Date(),
+      ...(stateVersion === undefined ? {} : { stateVersion }),
     };
 
     try {

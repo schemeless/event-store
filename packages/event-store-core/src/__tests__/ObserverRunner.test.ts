@@ -1,4 +1,5 @@
 import { runObservers } from '../ObserverRunner';
+import type { ObserverFailure, RunObserverOptions } from '../index';
 import type { PersistedEvent } from '../types';
 
 const makeEvent = (overrides = {}): PersistedEvent => ({
@@ -197,7 +198,7 @@ describe('ObserverRunner', () => {
       };
 
       // Should NOT throw
-      await expect(runObservers([event], [observer1, observer2])).resolves.toBeUndefined();
+      await expect(runObservers([event], [observer1, observer2])).resolves.toEqual([]);
 
       // Give fireAndForget handlers time to execute
       await new Promise((resolve) => setImmediate(resolve));
@@ -265,6 +266,130 @@ describe('ObserverRunner', () => {
       );
 
       consoleErrorSpy.mockRestore();
+    });
+
+    it.each<RunObserverOptions>([
+      { mode: 'live', onFailure: 'throw' },
+      { mode: 'live', onFailure: 'collect' },
+      { mode: 'rebuild', onFailure: 'throw' },
+      { mode: 'rebuild', onFailure: 'collect' },
+    ])('uses input event order and stable observer priorities with %j', async (options) => {
+      const events = [makeEvent({ id: 'second', sequence: 2 }), makeEvent({ id: 'first', sequence: 1 })];
+      const calls: string[] = [];
+      const observer = (name: string, priority?: number) => ({
+        name,
+        priority,
+        filters: [{ domain: 'test', type: 'Created' }],
+        apply: async (event: PersistedEvent) => {
+          await Promise.resolve();
+          calls.push(`${event.id}/${name}`);
+        },
+      });
+      const observers = [observer('last', 3), observer('tie-first'), observer('tie-second', 0), observer('first', -1)];
+
+      await expect(runObservers(events, observers, options)).resolves.toEqual([]);
+      expect(calls).toEqual([
+        'second/first',
+        'second/tie-first',
+        'second/tie-second',
+        'second/last',
+        'first/first',
+        'first/tie-first',
+        'first/tie-second',
+        'first/last',
+      ]);
+    });
+
+    it('collects awaited failures in order and continues after onError throws', async () => {
+      const events = [makeEvent(), makeEvent({ id: 'event-2' })];
+      const firstError = new Error('apply failed');
+      const secondError = { reason: 'second failure' };
+      const callbackError = new Error('onError failed');
+      const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+      const filters = [{ domain: 'test', type: 'Created' }];
+      const onError = jest.fn(() => {
+        throw callbackError;
+      });
+      const later = jest.fn((event) => {
+        expect(onError).toHaveBeenLastCalledWith(firstError, event);
+        if (event === events[0]) throw secondError;
+      });
+      const observers = [
+        { name: 'async failure', filters, apply: jest.fn().mockRejectedValue(firstError), onError },
+        { name: 'later', filters, apply: later },
+      ];
+
+      try {
+        const failures: ObserverFailure[] = await runObservers(events, observers, { onFailure: 'collect' });
+        expect(failures).toEqual([
+          { observerName: 'async failure', event: events[0], error: firstError },
+          { observerName: 'later', event: events[0], error: secondError },
+          { observerName: 'async failure', event: events[1], error: firstError },
+        ]);
+        expect(later.mock.calls).toEqual([[events[0]], [events[1]]]);
+        expect(log).toHaveBeenCalledTimes(2);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('onError'), callbackError);
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it('defaults to throwing the first awaited failure without calling onError', async () => {
+      const events = [makeEvent(), makeEvent({ id: 'event-2' })];
+      const error = new Error('apply failed');
+      const filters = [{ domain: 'test', type: 'Created' }];
+      const apply = jest.fn().mockRejectedValue(error);
+      const onError = jest.fn();
+      const later = jest.fn();
+
+      await expect(
+        runObservers(events, [{ name: 'fail', filters, apply, onError }, { name: 'later', filters, apply: later }])
+      ).rejects.toBe(error);
+      expect(apply.mock.calls).toEqual([[events[0]]]);
+      expect(onError).not.toHaveBeenCalled();
+      expect(later).not.toHaveBeenCalled();
+    });
+
+    it.each(['throw', 'collect'] as const)('keeps live detached failures outside %s results', async (onFailure) => {
+      const event = makeEvent();
+      const error = new Error('detached failure');
+      const onError = jest.fn();
+      let reject!: (error: Error) => void;
+      const observer = {
+        name: 'detached',
+        filters: [{ domain: 'test', type: 'Created' }],
+        fireAndForget: true,
+        onError,
+        apply: () =>
+          new Promise<void>((_, fail) => {
+            reject = fail;
+          }),
+      };
+
+      await expect(runObservers([event], [observer], { mode: 'live', onFailure })).resolves.toEqual([]);
+      expect(onError).not.toHaveBeenCalled();
+      reject(error);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(onError).toHaveBeenCalledWith(error, event);
+    });
+
+    it('isolates synchronous live detached errors in collect mode', async () => {
+      const event = makeEvent();
+      const error = new Error('synchronous detached failure');
+      const onError = jest.fn();
+      const observer = {
+        name: 'detached',
+        filters: [{ domain: 'test', type: 'Created' }],
+        fireAndForget: true,
+        onError,
+        apply: () => {
+          throw error;
+        },
+      };
+
+      await expect(runObservers([event], [observer])).rejects.toBe(error);
+      await expect(runObservers([event], [observer], { onFailure: 'collect' })).resolves.toEqual([]);
+      expect(onError.mock.calls).toEqual([[error, event]]);
     });
   });
 });

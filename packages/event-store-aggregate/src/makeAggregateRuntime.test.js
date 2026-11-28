@@ -59,6 +59,53 @@ describe('aggregate runtime', () => {
     expect(result.state).toEqual({ count: 12 });
   });
 
+  it.each([
+    [2, { stateVersion: 2 }, 1, 12],
+    [2, { stateVersion: 1 }, 0, 5],
+    [2, {}, 0, 5],
+    [2, null, 0, 5],
+    [undefined, { stateVersion: 1 }, 1, 12],
+  ])('hydrates aggregate version %s with snapshot metadata %j', async (stateVersion, metadata, after, count) => {
+    const aggregate = {
+      name: 'counter',
+      domain: 'counter',
+      stateVersion,
+      initialState: { count: 0 },
+      evolve: (state, event) => ({ count: state.count + event.payload.amount }),
+    };
+    const events = [
+      { sequence: 1, payload: { amount: 3 } },
+      { sequence: 2, payload: { amount: 2 } },
+    ];
+    const repo = adapter({
+      getSnapshot: jest.fn().mockResolvedValue(metadata && { ...metadata, state: { count: 10 }, sequence: 1 }),
+      getStreamEvents: jest.fn(async (_domain, _identifier, sequence) => events.slice(sequence)),
+    });
+
+    await expect(makeAggregateRuntime(repo).hydrate(aggregate, 'c1')).resolves.toEqual({
+      identifier: 'c1',
+      state: { count },
+      sequence: 2,
+    });
+    expect(repo.getStreamEvents).toHaveBeenCalledWith('counter', 'c1', after);
+  });
+
+  it.each([0, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '1', null])(
+    'rejects invalid state version %p before accessing storage',
+    async (stateVersion) => {
+      const repo = adapter();
+      const rt = makeAggregateRuntime(repo);
+      const aggregate = { name: 'counter', stateVersion, getIdentifier: jest.fn(() => 'c1') };
+      const error = { name: 'TypeError', message: 'Aggregate "counter" stateVersion must be a positive safe integer' };
+
+      await expect(rt.hydrate(aggregate, 'c1')).rejects.toMatchObject(error);
+      await expect(rt.handle(aggregate, {})).rejects.toMatchObject(error);
+      expect(aggregate.getIdentifier).not.toHaveBeenCalled();
+      expect(repo.getSnapshot).not.toHaveBeenCalled();
+      expect(repo.appendToStream).not.toHaveBeenCalled();
+    }
+  );
+
   it('precondition failure blocks handle', async () => {
     const rt = makeAggregateRuntime(adapter());
     const aggregate = {
@@ -174,6 +221,25 @@ describe('aggregate runtime', () => {
       created: new Date('2026-03-23T00:00:00.000Z'),
     });
     expect(result.state).toEqual({ count: 3 });
+  });
+
+  it.each([undefined, Number.MAX_SAFE_INTEGER])('saves snapshot metadata for aggregate version %s', async (version) => {
+    const saveSnapshot = jest.fn();
+    const rt = makeAggregateRuntime(adapter({ saveSnapshot }));
+    await rt.handle(
+      {
+        name: 'counter',
+        domain: 'counter',
+        stateVersion: version,
+        initialState: { count: 0 },
+        getIdentifier: () => 'c1',
+        decide: () => [],
+      },
+      {}
+    );
+    const [snapshot] = saveSnapshot.mock.calls[0];
+    expect(Object.prototype.hasOwnProperty.call(snapshot, 'stateVersion')).toBe(version !== undefined);
+    expect(snapshot.stateVersion).toBe(version);
   });
 
   it('ignores snapshot save failures after append succeeds', async () => {

@@ -58,6 +58,39 @@ describe('SQLite atomic batches (real engine)', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
+  it('migrates a legacy snapshot table twice and stores and clears state versions', async () => {
+    const db = openDb(filename);
+    try {
+      await db.execAsync(`
+        DROP TABLE event_store_entity_snapshots;
+        CREATE TABLE event_store_entity_snapshots (
+          domain TEXT NOT NULL,
+          identifier TEXT NOT NULL,
+          state TEXT NOT NULL,
+          sequence INTEGER NOT NULL,
+          created INTEGER NOT NULL,
+          PRIMARY KEY (domain, identifier)
+        );
+        INSERT INTO event_store_entity_snapshots VALUES ('test', 'old', '{"count":1}', 1, 1700000000000);
+      `);
+      await adapter.init();
+      await adapter.init();
+      const old = (await adapter.getSnapshot('test', 'old'))!;
+      expect(old).toMatchObject({ state: { count: 1 }, sequence: 1, stateVersion: undefined });
+
+      const stateVersion = Number.MAX_SAFE_INTEGER;
+      await adapter.saveSnapshot({ ...old, stateVersion });
+      expect(await adapter.getSnapshot('test', 'old')).toEqual({ ...old, stateVersion });
+      await adapter.saveSnapshot(old);
+      expect(await adapter.getSnapshot('test', 'old')).toEqual(old);
+      expect(await db.getFirstAsync('SELECT state_version FROM event_store_entity_snapshots')).toEqual({
+        state_version: null,
+      });
+    } finally {
+      await db.closeAsync();
+    }
+  });
+
   it('preserves input order and separate contiguous sequences, including delimiter-containing streams', async () => {
     await adapter.appendBatch([event('a1'), event('b1', 'b'), event('a2')], [version(), version('b')]);
     const events: any[] = [];

@@ -24,6 +24,7 @@ export interface Snapshot<State = any> {
   state: State;
   sequence: number;
   created: Date;
+  stateVersion?: number;
 }
 
 export interface EventStoreAdapter {

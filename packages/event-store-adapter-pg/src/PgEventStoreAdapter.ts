@@ -165,8 +165,14 @@ export class PgEventStoreAdapter implements BatchEventStoreAdapter, IncrementalE
           state JSONB NOT NULL,
           sequence INT NOT NULL,
           created TIMESTAMP(6) NOT NULL,
+          state_version BIGINT,
           PRIMARY KEY (domain, identifier)
         );
+      `);
+
+      await client.query(`
+        ALTER TABLE ${this.snapshotTableName}
+        ADD COLUMN IF NOT EXISTS state_version BIGINT;
       `);
 
       await client.query(`
@@ -577,7 +583,7 @@ export class PgEventStoreAdapter implements BatchEventStoreAdapter, IncrementalE
   async getSnapshot<State>(domain: string, identifier: string): Promise<Snapshot<State> | null> {
     const canonicalIdentifier = this.normalizeOptionalIdentifier(identifier, 'getSnapshot');
     const res = await this.query(
-      `SELECT domain, identifier, state, sequence, created
+      `SELECT domain, identifier, state, sequence, created, state_version
        FROM ${this.snapshotTableName}
        WHERE domain = $1 AND identifier = $2`,
       [domain, canonicalIdentifier]
@@ -594,19 +600,21 @@ export class PgEventStoreAdapter implements BatchEventStoreAdapter, IncrementalE
       state: row.state,
       sequence: Number(row.sequence),
       created: row.created instanceof Date ? row.created : new Date(row.created),
+      stateVersion: row.state_version == null ? undefined : Number(row.state_version),
     } as Snapshot<State>;
   }
 
   async saveSnapshot<State>(snapshot: Snapshot<State>): Promise<void> {
     const identifier = this.normalizeOptionalIdentifier(snapshot.identifier, 'saveSnapshot');
     await this.query(
-      `INSERT INTO ${this.snapshotTableName} (domain, identifier, state, sequence, created)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO ${this.snapshotTableName} (domain, identifier, state, sequence, created, state_version)
+       VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (domain, identifier) DO UPDATE
        SET state = EXCLUDED.state,
            sequence = EXCLUDED.sequence,
-           created = EXCLUDED.created`,
-      [snapshot.domain, identifier, snapshot.state, snapshot.sequence, snapshot.created]
+           created = EXCLUDED.created,
+           state_version = EXCLUDED.state_version`,
+      [snapshot.domain, identifier, snapshot.state, snapshot.sequence, snapshot.created, snapshot.stateVersion ?? null]
     );
   }
 }

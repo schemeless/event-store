@@ -85,9 +85,25 @@ export class ExpoSqliteEventStoreAdapter implements BatchEventStoreAdapter {
         state      TEXT NOT NULL,
         sequence   INTEGER NOT NULL,
         created    INTEGER NOT NULL,
+        state_version INTEGER,
         PRIMARY KEY (domain, identifier)
       );
     `);
+
+    const parts = this.snapshotTableName.split('.');
+    const table = parts.pop()!;
+    const columns = await this.db.getAllAsync<{ name: string }>('SELECT name FROM pragma_table_info(?, ?)', [
+      table,
+      parts[0] ?? null,
+    ]);
+    if (!columns.some(({ name }) => name.toLowerCase() === 'state_version')) {
+      try {
+        await this.db.execAsync(`ALTER TABLE ${this.snapshotTableName} ADD COLUMN state_version INTEGER`);
+      } catch (error) {
+        // Another connection may have added the column after the schema check.
+        if (!(error instanceof Error) || !error.message.includes('duplicate column name: state_version')) throw error;
+      }
+    }
   }
 
   async close(): Promise<void> {
@@ -381,7 +397,14 @@ export class ExpoSqliteEventStoreAdapter implements BatchEventStoreAdapter {
       `SELECT * FROM ${this.snapshotTableName}
        WHERE domain = ? AND identifier = ?`,
       [domain, canonicalIdentifier]
-    )) as { domain: string; identifier: string; state: string; sequence: number; created: number } | null;
+    )) as {
+      domain: string;
+      identifier: string;
+      state: string;
+      sequence: number;
+      created: number;
+      state_version: number | null;
+    } | null;
 
     if (!row) {
       return null;
@@ -393,6 +416,7 @@ export class ExpoSqliteEventStoreAdapter implements BatchEventStoreAdapter {
       state: JSON.parse(row.state),
       sequence: row.sequence,
       created: new Date(row.created),
+      stateVersion: row.state_version ?? undefined,
     };
   }
 
@@ -400,14 +424,15 @@ export class ExpoSqliteEventStoreAdapter implements BatchEventStoreAdapter {
     const identifier = this.normalizeOptionalIdentifier(snapshot.identifier, 'saveSnapshot');
     await this.db.runAsync(
       `INSERT OR REPLACE INTO ${this.snapshotTableName}
-       (domain, identifier, state, sequence, created)
-       VALUES (?, ?, ?, ?, ?)`,
+       (domain, identifier, state, sequence, created, state_version)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       [
         snapshot.domain,
         identifier,
         JSON.stringify(snapshot.state),
         snapshot.sequence,
         (snapshot.created instanceof Date ? snapshot.created : new Date(snapshot.created)).getTime(),
+        snapshot.stateVersion ?? null,
       ]
     );
   }

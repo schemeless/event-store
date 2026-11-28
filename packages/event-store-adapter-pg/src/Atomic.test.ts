@@ -65,6 +65,39 @@ describe('PostgreSQL atomic batches (independent pools)', () => {
   });
   const ids = async () => (await sql.query('SELECT id FROM atomic_events ORDER BY position')).rows.map((r) => r.id);
 
+  it('migrates a legacy snapshot table twice and stores and clears state versions', async () => {
+    const tableName = 'snapshot_migration_events';
+    const snapshots = 'snapshot_migration_events_snapshots';
+    const adapter = new PgEventStoreAdapter({ ...options, tableName });
+    try {
+      await sql.query(`
+        CREATE TABLE ${snapshots} (
+          domain VARCHAR(64) NOT NULL,
+          identifier VARCHAR(255) NOT NULL DEFAULT '',
+          state JSONB NOT NULL,
+          sequence INT NOT NULL,
+          created TIMESTAMP(6) NOT NULL,
+          PRIMARY KEY (domain, identifier)
+        );
+        INSERT INTO ${snapshots} VALUES ('test', 'old', '{"count":1}', 1, '2026-01-01');
+      `);
+      await adapter.init();
+      await adapter.init();
+      const old = (await adapter.getSnapshot('test', 'old'))!;
+      expect(old).toMatchObject({ state: { count: 1 }, sequence: 1, stateVersion: undefined });
+
+      const stateVersion = Number.MAX_SAFE_INTEGER;
+      await adapter.saveSnapshot({ ...old, stateVersion });
+      expect(await adapter.getSnapshot('test', 'old')).toEqual({ ...old, stateVersion });
+      await adapter.saveSnapshot(old);
+      expect(await adapter.getSnapshot('test', 'old')).toEqual(old);
+      expect((await sql.query(`SELECT state_version FROM ${snapshots}`)).rows).toEqual([{ state_version: null }]);
+    } finally {
+      await adapter.close();
+      await sql.query(`DROP TABLE IF EXISTS ${snapshots}, ${tableName}`);
+    }
+  });
+
   it('detects optional capabilities and preserves interleaved input order and sequences', async () => {
     expect(supportsAppendBatch(a)).toBe(true);
     expect(supportsIncrementalLog(a)).toBe(true);

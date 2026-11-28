@@ -1,1 +1,1 @@
-src/**
+# Include src/ alongside dist/ in published packages.
